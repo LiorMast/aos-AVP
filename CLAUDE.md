@@ -29,12 +29,14 @@ The **manifest, not `.gitmodules`, is the source of truth for branches**: Video,
 ./build-apk.sh                  # first run installs SDK/NDK, clones sources, creates a signing key; debug APK per ABI -> out/
 ./build-apk.sh --install        # also `adb install -r` the APK matching the device ABI
 ./build-apk.sh [--release] [--universal] [--flavor NAME] [--no-lint] [--clean] [--sync] [--install] [-- gradle args]
-./build-apk.sh --backup | --restore FILE    # device data; see --help (also explains moving off the official app)
+./build-apk.sh --backup [--thumbs|--no-thumbs] | --restore FILE    # device data; see --help (also explains moving off the official app)
 
 make                            # = cd Video && ./gradlew aND   (assembleNoamazonDebug, per-ABI split APKs)
 make full                       # adds -PadultScrape -Psponsor
 make install                    # installNoamazonDebug
 ```
+
+Nova's own export omits the generated thumbnails in the app's private `app_image_thumbs/` folder (an imported `media.db` expects them), so `--backup` saves them separately as `nova-thumbs_*.tar`: through `run-as` on debug builds, or on release builds only with `--thumbs`, via `pull_thumbs.py` (reads them through the exported `VideoProvider` with `adb shell content read`, no root, ~40 min per 10k files, resumable). `--restore` of a thumbnails tar needs a debug build.
 
 Gradle is run from `Video/` (`MediaLib` and `FileCoreLibrary` are pulled in by `Video/settings.gradle` and have no wrapper of their own). `aND` / `aNR` are Gradle abbreviations for `assembleNoamazonDebug` / `assembleNoamazonRelease`; CI builds `aNR`. Flavors: `noamazon` (default), `amazon`, `manageexternalstorage`. All `make` targets live in `core.mk` (`Makefile` only includes it). Without a local toolchain, `docker/Dockerfile` builds an image with everything plus a `repo sync` of `v6_4.xml`; run `make` inside it.
 

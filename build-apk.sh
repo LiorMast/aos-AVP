@@ -14,12 +14,13 @@ CMAKE_VERSION=3.22.1
 APP_ID=org.courville.nova
 DEVICE_EXPORT=/sdcard/Android/data/$APP_ID/files/backup.zip
 AUTO_SNAPSHOTS_KEPT=10
+THUMBS_DIR=app_image_thumbs
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 BACKUP_DIR=${NOVA_BACKUP_DIR:-$(dirname -- "$ROOT")/nova-backups}
 
 build_type=debug flavor=noamazon universal=0 lint=1 clean=0 sync=0 install=0
-action=build restore_file=
+action=build restore_file= thumbs=auto
 gradle_args=()
 
 if [[ -t 1 ]]; then
@@ -51,8 +52,9 @@ usage() {
   cat <<EOF
 Usage:
   ./build-apk.sh [options] [-- gradle args]   build Nova (debug, one APK per ABI by default)
-  ./build-apk.sh --backup                      copy Nova's data from the device to this PC
-  ./build-apk.sh --restore FILE                put a backup back (.zip export or .tar snapshot)
+  ./build-apk.sh --backup [--thumbs|--no-thumbs]   copy Nova's data from the device to this PC
+  ./build-apk.sh --restore FILE                put a backup back (.zip export, .tar snapshot
+                                               or .tar thumbnails)
 
 Build options:
   --release       release build (minified) instead of debug
@@ -69,6 +71,12 @@ creates your signing key. APKs are copied to out/.
 Backups go to $BACKUP_DIR
   --backup saves Nova's own export (Settings > Posters & info > Export ...) when it is on
   the device, plus a snapshot of the database and settings when a debug build is installed.
+  Nova's export leaves out the generated thumbnails ($THUMBS_DIR, which an imported database
+  expects to find, or those videos show no thumbnail). They are saved as nova-thumbs_*.tar:
+  automatically from a debug build (seconds); from a release build only with --thumbs, which
+  reads them through Nova's content provider (no root, but about 40 minutes for 10,000 files;
+  rerun to resume after an interruption, needs python3-pil). --no-thumbs skips them.
+  Restoring a thumbnails .tar needs a debug build; import the matching Nova export first.
   --install snapshots an installed debug build first (the last $AUTO_SNAPSHOTS_KEPT are kept in auto/).
   Backups contain your network share credentials: keep them private.
 
@@ -360,6 +368,76 @@ snapshot() {
   fi
 }
 
+# The generated thumbnails that media.db points at. Nova's export leaves them out, so an
+# imported database would show those videos without a thumbnail (it does not regenerate them).
+count_jpegs() { grep -c '\.jpg$' <<<"$1" || true; }
+
+device_thumb_count() {
+  "$ADB" shell "run-as $APP_ID sh -c 'ls $THUMBS_DIR 2>/dev/null | wc -l'" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+# Debug builds: run-as can tar the app's private folder directly.
+thumbs_from_run_as() {
+  local version file listing count on_device
+  version=$(app_version)
+  file=$BACKUP_DIR/nova-thumbs_$(date +%Y%m%d-%H%M%S)_${version:-unknown}.tar
+  "$ADB" shell am force-stop "$APP_ID"
+  if ! "$ADB" exec-out "run-as $APP_ID tar -cf - $THUMBS_DIR" >"$file.part" 2>/dev/null; then
+    rm -f "$file.part"
+    warn "could not read $THUMBS_DIR from the device"
+    return 1
+  fi
+  listing=$(tar -tf "$file.part" 2>/dev/null) || true
+  count=$(count_jpegs "$listing")
+  if ((count == 0)); then
+    rm -f "$file.part"
+    info "No generated thumbnails on the device ($THUMBS_DIR is empty)"
+    return 1
+  fi
+  on_device=$(device_thumb_count)
+  mv -f "$file.part" "$file"
+  info "Saved $count thumbnails as $file ($(du -h "$file" | cut -f1))"
+  if [[ $on_device =~ ^[0-9]+$ ]] && ((count < on_device)); then
+    warn "the device holds $on_device thumbnails but only $count were archived: rerun --backup"
+  fi
+}
+
+# Release builds refuse run-as, but Nova's exported content provider serves every thumbnail
+# file to adb, so no root is needed. About 4 files/s: resumable, the stage outlives a reboot.
+thumbs_from_provider() {
+  local puller=$ROOT/pull_thumbs.py serial version prefix work
+  [[ -f $puller ]] || die "$puller is missing"
+  python3 -I -c 'import PIL.Image' 2>/dev/null || die "pull_thumbs.py needs Pillow: sudo apt install python3-pil"
+  serial=$("$ADB" get-serialno | tr -d '\r')
+  version=$(app_version)
+  prefix=nova-thumbs_$(date +%Y%m%d-%H%M%S)_${version:-unknown}
+  work=${XDG_CACHE_HOME:-$HOME/.cache}/nova-thumbs-stage/$serial
+  mkdir -p "$work/out"
+  info "Reading thumbnails through Nova's content provider (about 40 minutes for 10,000; rerun to resume)"
+  if ! python3 -I "$puller" --adb "$ADB" --serial "$serial" --stage "$work/files" \
+    --out-dir "$work/out" --prefix "$prefix"; then
+    warn "not every thumbnail was read: rerun ./build-apk.sh --backup --thumbs to resume (progress is kept in $work)"
+    return 1
+  fi
+  mv -f "$work/out/$prefix.tar" "$work/out/$prefix.manifest.csv" "$BACKUP_DIR/"
+  rm -rf "$work"
+  info "Saved $BACKUP_DIR/$prefix.tar ($(du -h "$BACKUP_DIR/$prefix.tar" | cut -f1))"
+}
+
+backup_thumbs() {
+  [[ $thumbs != no ]] || return 1
+  installed_app || return 1
+  if app_debuggable; then
+    thumbs_from_run_as
+  elif [[ $thumbs == force ]]; then
+    thumbs_from_provider
+  else
+    echo "Thumbnails ($THUMBS_DIR) are not in Nova's export, and this release build refuses run-as."
+    echo "Pass --thumbs to read them through Nova's content provider (about 40 minutes for 10,000 files)."
+    return 1
+  fi
+}
+
 backup_device() {
   local saved=0 mtime stamp version file
   mkdir -p "$BACKUP_DIR"
@@ -379,6 +457,7 @@ backup_device() {
     saved=1
   fi
   if installed_app && app_debuggable && snapshot; then saved=1; fi
+  if backup_thumbs; then saved=1; fi
   ((saved)) || die "nothing to back up. In Nova: Settings > Posters & info > Export media library +
   credentials + shortcuts, wait for the confirmation, then run --backup again."
   echo "Backups contain your network share credentials: keep them private."
@@ -427,6 +506,42 @@ restore_snapshot() {
   fi
   "$ADB" shell rm -f "$tmp"
   info "Restored $(basename -- "$file"): start Nova to use it"
+}
+
+# A snapshot (databases + settings) and a thumbnails archive are both .tar files
+tar_kind() {
+  local listing
+  listing=$(tar -tf "$1" 2>/dev/null) || die "$1 is not a tar archive"
+  if [[ $'\n'$listing$'\n' == *$'\ndatabases/media.db\n'* ]]; then
+    echo snapshot
+  elif grep -qE "^$THUMBS_DIR/.+\.jpg\$" <<<"$listing"; then
+    echo thumbs
+  else
+    die "$1 is neither a Nova snapshot nor a thumbnails archive"
+  fi
+}
+
+# Merges into the existing folder: thumbnails of videos scanned since the backup stay.
+restore_thumbs() {
+  local file=$1 expected have tmp=/data/local/tmp/nova-thumbs.tar
+  expected=$(count_jpegs "$(tar -tf "$file")")
+  installed_app || die "Nova is not installed on the device"
+  app_debuggable || die "the installed Nova is not a debug build, so thumbnails cannot be restored
+  into it (run-as is refused): install your own build first (--install)"
+  "$ADB" push "$(host_path "$file")" "$tmp" >/dev/null
+  "$ADB" shell am force-stop "$APP_ID"
+  if ! "$ADB" shell "cat $tmp | run-as $APP_ID tar -xf -"; then
+    "$ADB" shell rm -f "$tmp"
+    die "restoring $file failed"
+  fi
+  "$ADB" shell rm -f "$tmp"
+  have=$(device_thumb_count)
+  info "Restored $expected thumbnails from $(basename -- "$file"); the device now holds ${have:-?}"
+  if [[ $have =~ ^[0-9]+$ ]] && ((have < expected)); then
+    warn "fewer thumbnails on the device ($have) than in the archive ($expected)"
+  fi
+  echo "The imported database must be the matching one: import the Nova export taken with these thumbnails"
+  echo "(Settings > Posters & info > Import ...), otherwise Nova will not use them."
 }
 
 install_apk() {
@@ -491,6 +606,8 @@ while (($#)); do
     --sync) sync=1 ;;
     --install) install=1 ;;
     --backup) action=backup ;;
+    --thumbs) thumbs=force ;;
+    --no-thumbs) thumbs=no ;;
     --restore)
       (($# > 1)) || die "--restore needs a file"
       action=restore
@@ -528,8 +645,11 @@ case $action in
     setup_adb
     case $restore_file in
       *.zip) restore_export "$restore_file" ;;
-      *.tar) restore_snapshot "$restore_file" ;;
-      *) die "expected a Nova export (.zip) or a snapshot (.tar): $restore_file" ;;
+      *.tar)
+        kind=$(tar_kind "$restore_file")
+        "restore_$kind" "$restore_file"
+        ;;
+      *) die "expected a Nova export (.zip), a snapshot or a thumbnails archive (.tar): $restore_file" ;;
     esac
     ;;
   build)
