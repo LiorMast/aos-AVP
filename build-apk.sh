@@ -19,7 +19,7 @@ THUMBS_DIR=app_image_thumbs
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 BACKUP_DIR=${NOVA_BACKUP_DIR:-$(dirname -- "$ROOT")/nova-backups}
 
-build_type=debug flavor=noamazon universal=0 lint=1 clean=0 sync=0 install=0
+build_type=debug flavor=noamazon universal=0 lint=1 clean=0 sync=0 install=0 downgrade=0
 action=build restore_file= thumbs=auto
 gradle_args=()
 
@@ -64,6 +64,7 @@ Build options:
   --clean         clean first (also wipes native objects: full native rebuild)
   --sync          fetch the submodules and fast-forward them to their default.xml branch
   --install       install the APK matching the connected device (adb install -r)
+  --downgrade     with --install: allow a lower versionCode (adb install -r -d, debug builds only)
 
 The first build installs the Android SDK/NDK, clones the sources listed in default.xml and
 creates your signing key. APKs are copied to out/.
@@ -570,7 +571,9 @@ install_apk() {
     fi
   fi
   info "Installing $(basename -- "$apk")"
-  if log=$("$ADB" install -r "$(host_path "$ROOT/$apk")" 2>&1); then
+  local -a flags=(-r)
+  ((downgrade)) && flags+=(-d)
+  if log=$("$ADB" install "${flags[@]}" "$(host_path "$ROOT/$apk")" 2>&1); then
     echo "$log" | tail -n 1
     return
   fi
@@ -584,7 +587,7 @@ install_apk() {
       echo
       echo "The installed Nova has a higher versionCode. Universal builds use a fixed versionCode that is"
       echo "higher than the date-based one of per-ABI builds, so stick to one kind; a debug build can be"
-      echo "downgraded with: adb install -r -d <apk>"
+      echo "downgraded with: ./build-apk.sh --install --downgrade"
       ;;
   esac
   exit 1
@@ -605,6 +608,7 @@ while (($#)); do
     --clean) clean=1 ;;
     --sync) sync=1 ;;
     --install) install=1 ;;
+    --downgrade) downgrade=1 ;;
     --backup) action=backup ;;
     --thumbs) thumbs=force ;;
     --no-thumbs) thumbs=no ;;
