@@ -19,9 +19,14 @@ THUMBS_DIR=app_image_thumbs
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 BACKUP_DIR=${NOVA_BACKUP_DIR:-$(dirname -- "$ROOT")/nova-backups}
 
-build_type=debug flavor=noamazon universal=0 lint=1 clean=0 sync=0 install=0 downgrade=0
+# install=default: install when a device answers over adb (--install insists, --no-install skips)
+build_type=debug flavor=noamazon universal=1 lint=1 clean=0 sync=0 install=default downgrade=0
 action=build restore_file= thumbs=auto
+# the same build machine as vlc-android's build-apk.sh unless NOVA_BUILD_HOST says otherwise
+build_host=${NOVA_BUILD_HOST-${VLC_BUILD_HOST:-}}
 gradle_args=()
+# core.mk's native build knobs, handed on to remote builds
+NATIVE_ENV=(BUILD NDK_CPU_ARM_NEON NDK_CPU_X86 NDK_CPU_X86_64 MAKE_JOBS VERBOSE NDK_DEBUG ASAN)
 
 if [[ -t 1 ]]; then
   bold=$'\e[1m' yellow=$'\e[1;33m' red=$'\e[1;31m' reset=$'\e[0m'
@@ -42,7 +47,7 @@ uninstall, because the two are signed with different keys. To keep your library:
   2. In it: Settings > Posters & info > Export media library + credentials + shortcuts.
   3. ./build-apk.sh --backup           copies that export to this PC, checks its DB version
   4. adb uninstall $APP_ID  removes the official app and its data
-  5. ./build-apk.sh --install, then ./build-apk.sh --restore <the saved .zip>
+  5. ./build-apk.sh (builds and installs), then ./build-apk.sh --restore <the saved .zip>
   6. In your build: Settings > Posters & info > Import media library + credentials + shortcuts.
 Settings are not part of Nova's export: set them again once (and log in to Trakt again).
 EOF
@@ -51,23 +56,39 @@ EOF
 usage() {
   cat <<EOF
 Usage:
-  ./build-apk.sh [options] [-- gradle args]   build Nova (debug, one APK per ABI by default)
+  ./build-apk.sh [options] [-- gradle args]   build Nova (debug, one universal APK by default)
+                                               and install it on the connected device
   ./build-apk.sh --backup [--thumbs|--no-thumbs]   copy Nova's data from the device to this PC
   ./build-apk.sh --restore FILE                put a backup back (.zip export, .tar snapshot
                                                or .tar thumbnails)
 
 Build options:
   --release       release build (minified) instead of debug
-  --universal     a single APK for all ABIs
+  --universal     a single APK for all ABIs (the default)
+  --per-abi       one APK per ABI instead
   --flavor NAME   noamazon (default), amazon or manageexternalstorage
   --no-lint       skip the lint pass that runs before assemble
   --clean         clean first (also wipes native objects: full native rebuild)
   --sync          fetch the submodules and fast-forward them to their default.xml branch
-  --install       install the APK matching the connected device (adb install -r)
-  --downgrade     with --install: allow a lower versionCode (adb install -r -d, debug builds only)
+  --install       install the APK matching the connected device (adb install -r); the default,
+                  but without this flag a build with no device reachable only warns
+  --no-install    only build: leave the APKs in out/
+  --downgrade     with the install: allow a lower versionCode (adb install -r -d, debug builds only)
+  --remote HOST   build on another Linux machine over ssh (default: \$NOVA_BUILD_HOST, else
+                  \$VLC_BUILD_HOST${build_host:+, now $build_host}) and copy the APKs back;
+                  --sync and --install still act on this checkout and the device attached here
+  --local         build here even when a build host is set
 
 The first build installs the Android SDK/NDK, clones the sources listed in default.xml and
 creates your signing key. APKs are copied to out/.
+
+Remote builds sync this workspace (submodules and their .git included, gitignored files such
+as build outputs left out) to HOST:\$NOVA_REMOTE_DIR with rsync and run this script there, so
+HOST needs key-based ssh login, rsync, git, make, python3, curl, unzip and a JDK 17+ (e.g.
+sudo apt install rsync git make python3 curl unzip openjdk-17-jdk-headless); the script
+installs the Android SDK and NDK there itself. The native knobs of core.mk (BUILD,
+NDK_CPU_*, MAKE_JOBS, ...) are passed on. Signing keys travel both ways through
+$BACKUP_DIR/signing, so remote builds install over local ones.
 
 Backups go to $BACKUP_DIR
   --backup saves Nova's own export (Settings > Posters & info > Export ...) when it is on
@@ -86,6 +107,9 @@ Environment:
   JAVA_HOME                       JDK 17+ (default: found in /usr/lib/jvm)
   NOVA_SIGNING_PROPS              signing settings (default ~/.android/nova-keystore.properties)
   NOVA_BACKUP_DIR                 backup directory
+  NOVA_BUILD_HOST                 [user@]host to build on (unset: VLC_BUILD_HOST; empty: build here)
+  NOVA_REMOTE_DIR                 workspace on the build host, relative to its home
+                                  (default aos-AVP)
   ADB, ANDROID_SERIAL             adb to use (ADB=adb.exe uses Windows' adb) and device
 
 $(migration_recipe)
@@ -234,7 +258,14 @@ sync_sources() {
 
 setup_signing() {
   local props=${NOVA_SIGNING_PROPS:-$HOME/.android/nova-keystore.properties}
-  local keystore=$HOME/.android/nova-release.jks
+  local keystore=$HOME/.android/nova-release.jks saved=$BACKUP_DIR/signing
+  if [[ ! -f $props && ! -e $keystore && -f $saved/nova-release.jks && -f $saved/nova-keystore.properties ]]; then
+    mkdir -p "$(dirname -- "$keystore")" "$(dirname -- "$props")"
+    cp "$saved/nova-release.jks" "$keystore"
+    # storeFile is an absolute path, which differs when the key comes from another machine
+    (umask 077 && sed "s|^storeFile=.*|storeFile=$keystore|" "$saved/nova-keystore.properties" >"$props")
+    info "Restored your signing key $keystore and $props from $saved"
+  fi
   if [[ ! -f $props ]]; then
     [[ ! -e $keystore ]] || die "$keystore exists but its settings file $props is missing.
   Restore it (or point NOVA_SIGNING_PROPS at it); an existing key is never overwritten."
@@ -251,9 +282,10 @@ setup_signing() {
       printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=nova\nkeyPassword=%s\n' \
         "$keystore" "$password" "$password" >"$props"
     )
-    mkdir -p "$BACKUP_DIR/signing"
-    cp "$keystore" "$props" "$BACKUP_DIR/signing/"
-    warn "keep $keystore and $props (copies are in $BACKUP_DIR/signing):
+    mkdir -p "$saved"
+    cp "$keystore" "$saved/"
+    cp "$props" "$saved/nova-keystore.properties"
+    warn "keep $keystore and $props (copies are in $saved):
   without them, new builds cannot update the installed app."
   fi
   # Video/build.gradle signs debug and release builds with this file; Video ignores it in git
@@ -281,7 +313,11 @@ build_apks() {
   mkdir -p out
   rm -f out/*.apk
   cp "${apks[@]}" out/
-  local where=$ROOT/out
+  list_apks
+}
+
+list_apks() {
+  local apk where=$ROOT/out
   if command -v wslpath >/dev/null; then where+=" ($(wslpath -w "$ROOT/out"))"; fi
   info "APKs in $where:"
   for apk in out/*.apk; do
@@ -289,19 +325,125 @@ build_apks() {
   done
 }
 
+# --- remote build ------------------------------------------------------------------
+
+# A copy of this machine's signing key in the backup dir, for the build host to restore
+stage_signing_key() {
+  local props=${NOVA_SIGNING_PROPS:-$HOME/.android/nova-keystore.properties} saved=$BACKUP_DIR/signing
+  local store_file
+  [[ -f $props ]] || return 0
+  store_file=$(sed -n 's/^storeFile=//p' "$props")
+  [[ -f $store_file ]] || return 0
+  mkdir -p "$saved"
+  if [[ ! -f $saved/nova-release.jks ]]; then
+    cp "$store_file" "$saved/nova-release.jks"
+    (umask 077 && cp "$props" "$saved/nova-keystore.properties")
+  elif ! cmp -s "$store_file" "$saved/nova-release.jks"; then
+    warn "$store_file differs from the copy in $saved, which the build host gets:
+  its APKs will not install over builds signed with $store_file"
+  fi
+}
+
+# Files git tracks although a .gitignore matches them (MediaLib/proguard-project.txt), as
+# rsync patterns
+tracked_ignored() {
+  git ls-files -ci --exclude-standard | sed 's|^|/|'
+  git submodule foreach -q --recursive 'git ls-files -ci --exclude-standard | sed "s|^|/$displaypath/|"'
+}
+
+# Sync the workspace to the build host, run this script there and bring the APKs back.
+# Gitignored files (build outputs, native objects, local.properties, keystore.properties)
+# stay out; .git does not, since the script there finds its sources through it.
+remote_build() {
+  local rdir=${NOVA_REMOTE_DIR:-aos-AVP} rbackup tool cmd var
+  local -a ssh_cmd forward=() env_vars=() tty=() filters
+  rbackup=$(dirname -- "$rdir")/nova-backups
+  for tool in ssh rsync; do
+    command -v "$tool" >/dev/null || die "$tool not found, install it with: sudo apt install ${tool/ssh/openssh-client}"
+  done
+  mkdir -p -m 700 "$HOME/.ssh"
+  # one ssh connection for all the steps below
+  ssh_cmd=(ssh -o ControlMaster=auto -o "ControlPath=$HOME/.ssh/nova-build-%C" -o ControlPersist=120)
+  # sentry.properties is gitignored but -PbugReport needs it
+  filters=(--include=/Video/sentry.properties --filter=':- .gitignore' --exclude=/out/ --exclude=.idea/)
+
+  local probe arch missing
+  probe=$("${ssh_cmd[@]}" "$build_host" "uname -m; for t in rsync git make python3 curl unzip javac; do
+      command -v \$t >/dev/null || printf '%s ' \$t; done; echo
+    mkdir -p $(printf %q "$rdir") $(printf %q "$rbackup/signing") && chmod 700 $(printf %q "$rbackup/signing")")
+  arch=$(sed -n 1p <<<"$probe")
+  missing=$(sed -n 2p <<<"$probe")
+  # Google ships the Linux SDK tools (aapt2, the NDK) for x86_64 only
+  [[ $arch == x86_64 ]] || die "$build_host is an $arch machine, but Android's Linux build tools
+  (aapt2, the NDK) only exist for x86_64: build on an x86_64 machine instead"
+  [[ -z $missing ]] || die "$build_host lacks: $missing
+  Install them there with: sudo apt install rsync git make python3 curl unzip openjdk-17-jdk-headless"
+
+  # this checkout is the one to build: clone what is missing (and --sync) here first
+  sync_sources
+  stage_signing_key
+  info "Syncing the sources to $build_host:$rdir"
+  rsync -rlpt --delete -e "${ssh_cmd[*]}" --include-from=<(tracked_ignored) "${filters[@]}" \
+    "$ROOT/" "$build_host:$rdir/"
+  if [[ -d $BACKUP_DIR/signing ]]; then
+    rsync -rt --ignore-existing --chmod=D700,F600 -e "${ssh_cmd[*]}" \
+      "$BACKUP_DIR/signing/" "$build_host:$rbackup/signing/"
+  fi
+
+  if [[ $build_type == release ]]; then forward+=(--release); fi
+  if ((!universal)); then forward+=(--per-abi); fi
+  # the APK is installed from here once copied back: the build host has no device
+  forward+=(--no-install)
+  if ((!lint)); then forward+=(--no-lint); fi
+  if ((clean)); then forward+=(--clean); fi
+  forward+=(--flavor "$flavor")
+  if ((${#gradle_args[@]})); then forward+=(-- "${gradle_args[@]}"); fi
+  for var in "${NATIVE_ENV[@]}"; do
+    if [[ -n ${!var+set} ]]; then env_vars+=("$var=${!var}"); fi
+  done
+  cmd="cd $(printf %q "$rdir") && NOVA_BUILD_HOST= "
+  if ((${#env_vars[@]})); then cmd+="$(printf '%q ' "${env_vars[@]}")"; fi
+  cmd+="./build-apk.sh $(printf '%q ' "${forward[@]}")"
+  if [[ -t 0 && -t 1 ]]; then tty=(-t); fi
+  info "Building on $build_host"
+  "${ssh_cmd[@]}" "${tty[@]}" "$build_host" "$cmd"
+
+  # a key the build host created comes back, for local builds to restore
+  mkdir -p "$BACKUP_DIR/signing" out
+  rsync -rt --ignore-existing --chmod=D700,F600 -e "${ssh_cmd[*]}" \
+    "$build_host:$rbackup/signing/" "$BACKUP_DIR/signing/"
+  rsync -rt --delete -e "${ssh_cmd[*]}" "$build_host:$rdir/out/" "$ROOT/out/"
+  list_apks
+}
+
 # --- device ------------------------------------------------------------------------
 
-setup_adb() {
+find_adb() {
   if [[ -z ${ADB:-} ]]; then
     ADB=adb
     command -v adb >/dev/null || ADB=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}/platform-tools/adb
   fi
+}
+
+setup_adb() {
+  find_adb
   command -v "$ADB" >/dev/null || die "adb not found: install it (sudo apt install adb) or set ADB"
   local state
   if ! state=$("$ADB" get-state 2>&1); then
     die "no device reachable over adb: $state
   Wireless debugging: enable it on the phone, then adb pair <ip:port> and adb connect <ip:port>.
   USB: attach the phone to WSL with usbipd-win, or use Windows' adb: ADB=adb.exe ./build-apk.sh ..."
+  fi
+}
+
+# install=default becomes 1 when a device answers over adb, else 0 with a warning
+want_device() {
+  [[ $install == default ]] || return 0
+  install=1
+  find_adb
+  if ! command -v "$ADB" >/dev/null || ! "$ADB" get-state >/dev/null 2>&1; then
+    warn "no device reachable over adb: the APK will only be built (--install to insist, --no-install to skip this check)"
+    install=0
   fi
 }
 
@@ -585,9 +727,9 @@ install_apk() {
       ;;
     *INSTALL_FAILED_VERSION_DOWNGRADE*)
       echo
-      echo "The installed Nova has a higher versionCode. Universal builds use a fixed versionCode that is"
-      echo "higher than the date-based one of per-ABI builds, so stick to one kind; a debug build can be"
-      echo "downgraded with: ./build-apk.sh --install --downgrade"
+      echo "The installed Nova has a higher versionCode. Universal builds (the default) use a fixed versionCode"
+      echo "that is higher than the date-based one of --per-abi builds, so stick to one kind; a debug build can"
+      echo "be downgraded with: ./build-apk.sh --downgrade"
       ;;
   esac
   exit 1
@@ -599,6 +741,7 @@ while (($#)); do
   case $1 in
     --release) build_type=release ;;
     --universal) universal=1 ;;
+    --per-abi) universal=0 ;;
     --flavor)
       (($# > 1)) || die "--flavor needs a value"
       flavor=$2
@@ -608,7 +751,14 @@ while (($#)); do
     --clean) clean=1 ;;
     --sync) sync=1 ;;
     --install) install=1 ;;
+    --no-install) install=0 ;;
     --downgrade) downgrade=1 ;;
+    --remote)
+      (($# > 1)) || die "--remote needs a host"
+      build_host=$2
+      shift
+      ;;
+    --local) build_host= ;;
     --backup) action=backup ;;
     --thumbs) thumbs=force ;;
     --no-thumbs) thumbs=no ;;
@@ -657,6 +807,13 @@ case $action in
     esac
     ;;
   build)
+    want_device
+    if [[ -n $build_host ]]; then
+      if ((install)); then setup_adb; fi
+      remote_build
+      if ((install)); then install_apk; fi
+      exit 0
+    fi
     check_build_host
     if ((install)); then setup_adb; fi
     setup_java
